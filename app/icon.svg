@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <rect width="32" height="32" rx="7" fill="#22d3ee"/>
+  <g fill="#0a1622">
+    <!-- handle -->
+    <rect x="10.5" y="14.5" width="11" height="3" rx="0.5"/>
+    <!-- inner plates -->
+    <rect x="7.5" y="11" width="4" height="10" rx="1"/>
+    <rect x="20.5" y="11" width="4" height="10" rx="1"/>
+    <!-- outer plates -->
+    <rect x="4.5" y="13" width="2.5" height="6" rx="0.5"/>
+    <rect x="25" y="13" width="2.5" height="6" rx="0.5"/>
+  </g>
+</svg>
