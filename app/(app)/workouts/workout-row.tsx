@@ -4,7 +4,7 @@ import { useState, useTransition } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { format, isToday, isYesterday } from "date-fns";
-import { ChevronRight, Trash2 } from "lucide-react";
+import { ChevronRight, RotateCcw, Trash2 } from "lucide-react";
 import { Card } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 
@@ -40,6 +40,12 @@ export function WorkoutRow({
   const [hidden, setHidden] = useState(false);
   const active = !endedAt;
 
+  function onRepeat(e: React.MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    startTransition(() => router.push(`/workouts/new?from=${id}`));
+  }
+
   async function onDelete(e: React.MouseEvent) {
     e.preventDefault();
     e.stopPropagation();
@@ -70,6 +76,17 @@ export function WorkoutRow({
           </div>
         </div>
         <div className="flex items-center gap-1 shrink-0">
+          {!active && (
+            <button
+              onClick={onRepeat}
+              disabled={pending}
+              className="p-2 rounded-md text-muted-foreground hover:text-primary hover:bg-primary/10 transition-colors opacity-0 group-hover:opacity-100 focus:opacity-100 md:opacity-0 [@media(pointer:coarse)]:opacity-100 disabled:opacity-30"
+              aria-label="Start a new workout from this one"
+              title="Repeat this workout"
+            >
+              <RotateCcw className="size-4" />
+            </button>
+          )}
           <button
             onClick={onDelete}
             disabled={pending}

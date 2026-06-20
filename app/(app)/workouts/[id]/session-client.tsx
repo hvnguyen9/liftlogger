@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, useTransition } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { format } from "date-fns";
@@ -13,6 +13,7 @@ import {
   Dumbbell,
   Flame,
   MoreVertical,
+  Pencil,
   Plus,
   RotateCcw,
   Search,
@@ -30,6 +31,8 @@ import { cn, estimatedOneRepMax } from "@/lib/utils";
 
 type FullSet = SetEntry & { exercise: Exercise };
 type Workout = WorkoutSession & { sets: FullSet[] };
+
+export type LastPerformance = { weight: number; reps: number; performedAt: Date };
 
 const MUSCLE_LABELS: Record<string, string> = {
   CHEST: "Chest",
@@ -50,16 +53,20 @@ export function WorkoutSessionClient({
   workout: initial,
   exercises,
   exerciseById: initialExerciseMap,
+  lastPerformance = {},
 }: {
   workout: Workout;
   exercises: Exercise[];
   exerciseById: Record<string, Exercise>;
+  lastPerformance?: Record<string, LastPerformance>;
 }) {
   const router = useRouter();
   const unit = useWeightUnit();
   const [workout, setWorkout] = useState<Workout>(initial);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [nameDraft, setNameDraft] = useState("");
   const [_, startTransition] = useTransition();
 
   const completedSet = useMemo(
@@ -147,6 +154,35 @@ export function WorkoutSessionClient({
     startTransition(() => router.push("/workouts"));
   }
 
+  function repeatWorkout() {
+    setMenuOpen(false);
+    startTransition(() => router.push(`/workouts/new?from=${workout.id}`));
+  }
+
+  function startRename() {
+    setMenuOpen(false);
+    setNameDraft(workout.name ?? "");
+    setRenaming(true);
+  }
+
+  async function saveName() {
+    const trimmed = nameDraft.trim();
+    const next = trimmed.length > 0 ? trimmed : null;
+    setRenaming(false);
+    if (next === (workout.name ?? null)) return;
+    const prevName = workout.name;
+    setWorkout((w) => ({ ...w, name: next })); // optimistic
+    const res = await fetch(`/api/workouts/${workout.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: next }),
+    });
+    if (!res.ok) {
+      setWorkout((w) => ({ ...w, name: prevName })); // roll back
+      alert("Could not rename workout.");
+    }
+  }
+
   async function deleteWorkout() {
     setMenuOpen(false);
     const label = workout.name || format(workout.startedAt, "EEE, MMM d");
@@ -189,22 +225,54 @@ export function WorkoutSessionClient({
     <div className="pb-24 md:pb-12">
       <header className="sticky top-14 z-20 bg-background/95 backdrop-blur-xl border-b border-border">
         <div className="max-w-2xl mx-auto px-4 py-2.5 flex items-center justify-between gap-2">
-          <Link
-            href="/workouts"
-            className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground -ml-1 p-1"
-          >
-            <ArrowLeft className="size-4" /> Back
-          </Link>
-          <div className="text-center min-w-0">
-            <div className="font-semibold truncate text-sm">
-              {workout.name || format(workout.startedAt, "EEE, MMM d")}
+          {renaming ? (
+            <div className="flex items-center gap-1.5 w-full">
+              <Input
+                autoFocus
+                value={nameDraft}
+                onChange={(e) => setNameDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") saveName();
+                  if (e.key === "Escape") setRenaming(false);
+                }}
+                placeholder="Name this workout…"
+                maxLength={80}
+                className="h-9"
+              />
+              <Button size="sm" onClick={saveName}>
+                <Check className="size-4" />
+              </Button>
+              <button
+                onClick={() => setRenaming(false)}
+                className="p-2 rounded-md text-muted-foreground hover:text-foreground hover:bg-accent/40"
+                aria-label="Cancel rename"
+              >
+                <X className="size-5" />
+              </button>
             </div>
-            <div className="text-[11px] text-muted-foreground tabular-nums">
-              {totals.exerciseCount} ex · {totals.setCount} sets ·{" "}
-              {Math.round(totals.volume).toLocaleString()} {unit}
-            </div>
-          </div>
-          <div className="flex items-center gap-1">
+          ) : (
+            <>
+              <Link
+                href="/workouts"
+                className="flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground -ml-1 p-1"
+              >
+                <ArrowLeft className="size-4" /> Back
+              </Link>
+              <button
+                onClick={startRename}
+                className="text-center min-w-0 group rounded-md px-2 py-0.5 hover:bg-accent/40 transition-colors"
+                aria-label="Rename workout"
+              >
+                <div className="font-semibold truncate text-sm flex items-center justify-center gap-1.5">
+                  {workout.name || format(workout.startedAt, "EEE, MMM d")}
+                  <Pencil className="size-3 text-muted-foreground opacity-0 group-hover:opacity-100 [@media(pointer:coarse)]:opacity-60 transition-opacity shrink-0" />
+                </div>
+                <div className="text-[11px] text-muted-foreground tabular-nums truncate">
+                  {format(workout.startedAt, "MMM d")} · {totals.exerciseCount} ex ·{" "}
+                  {totals.setCount} sets · {Math.round(totals.volume).toLocaleString()} {unit}
+                </div>
+              </button>
+              <div className="flex items-center gap-1">
             {!workout.endedAt ? (
               <Button size="sm" onClick={finishWorkout}>
                 <Check className="size-4" /> Finish
@@ -223,7 +291,19 @@ export function WorkoutSessionClient({
               {menuOpen && (
                 <>
                   <div className="fixed inset-0 z-20" onClick={() => setMenuOpen(false)} />
-                  <div className="absolute right-0 top-full mt-1 z-30 min-w-40 rounded-md border border-border bg-popover shadow-md py-1">
+                  <div className="absolute right-0 top-full mt-1 z-30 min-w-48 rounded-md border border-border bg-popover shadow-md py-1">
+                    <button
+                      onClick={startRename}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-accent/60"
+                    >
+                      <Pencil className="size-4 text-muted-foreground" /> Rename workout
+                    </button>
+                    <button
+                      onClick={repeatWorkout}
+                      className="w-full flex items-center gap-2 px-3 py-2 text-sm hover:bg-accent/60"
+                    >
+                      <RotateCcw className="size-4 text-muted-foreground" /> Repeat workout
+                    </button>
                     <button
                       onClick={deleteWorkout}
                       className="w-full flex items-center gap-2 px-3 py-2 text-sm text-destructive hover:bg-destructive/10"
@@ -235,6 +315,8 @@ export function WorkoutSessionClient({
               )}
             </div>
           </div>
+            </>
+          )}
         </div>
       </header>
 
@@ -268,6 +350,7 @@ export function WorkoutSessionClient({
             exercise={g.exercise}
             sets={g.sets.filter((s) => !s.id.startsWith("__placeholder"))}
             completed={completedSet.has(g.exercise.id)}
+            prev={lastPerformance[g.exercise.id] ?? null}
             onAddSet={(w, r) => addSet(g.exercise.id, w, r)}
             onDeleteSet={deleteSet}
             onToggleComplete={(done) => setExerciseComplete(g.exercise.id, done)}
@@ -303,6 +386,7 @@ function ExerciseBlock({
   exercise,
   sets,
   completed,
+  prev,
   onAddSet,
   onDeleteSet,
   onToggleComplete,
@@ -312,6 +396,7 @@ function ExerciseBlock({
   exercise: Exercise;
   sets: FullSet[];
   completed: boolean;
+  prev: LastPerformance | null;
   onAddSet: (weight: number, reps: number) => Promise<void>;
   onDeleteSet: (id: string) => Promise<void>;
   onToggleComplete: (done: boolean) => Promise<void>;
@@ -319,8 +404,11 @@ function ExerciseBlock({
   unit: "lb" | "kg";
 }) {
   const last = sets.length > 0 ? sets[sets.length - 1] : null;
-  const [weight, setWeight] = useState<string>(last ? String(last.weight) : "");
-  const [reps, setReps] = useState<string>(last ? String(last.reps) : "");
+  // Seed the inputs from this session's last set, falling back to what was
+  // logged for this exercise last time — so you can add a rep or some weight.
+  const seed = last ?? prev;
+  const [weight, setWeight] = useState<string>(seed ? String(seed.weight) : "");
+  const [reps, setReps] = useState<string>(seed ? String(seed.reps) : "");
   const [submitting, setSubmitting] = useState(false);
 
   async function submit() {
@@ -469,6 +557,25 @@ function ExerciseBlock({
             </div>
           ))}
         </div>
+      )}
+
+      {!readonly && prev && (
+        <button
+          type="button"
+          onClick={() => {
+            setWeight(String(prev.weight));
+            setReps(String(prev.reps));
+          }}
+          className="w-full mb-2 flex items-center justify-between gap-2 rounded-lg border border-dashed border-border bg-muted/30 px-3 py-2 text-left text-xs hover:bg-muted/50 active:scale-[0.99] transition"
+        >
+          <span className="flex items-center gap-1.5 text-muted-foreground">
+            <RotateCcw className="size-3.5" />
+            Last time · {format(prev.performedAt, "MMM d")}
+          </span>
+          <span className="font-mono tabular-nums font-medium text-foreground">
+            {prev.weight} {unit} × {prev.reps}
+          </span>
+        </button>
       )}
 
       {!readonly && (
@@ -637,16 +744,33 @@ function ExercisePicker({
     );
   }, [exercises, query]);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  // Mobile: a full-height sheet anchored to the TOP with the search pinned, so
+  // the on-screen keyboard (which rises from the bottom) never covers the search
+  // box or the top results. Desktop: a centered modal.
   return (
-    <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm grid place-items-end md:place-items-center">
-      <div className="w-full md:max-w-lg md:rounded-xl bg-card border-t md:border border-border md:m-4 max-h-[85vh] flex flex-col rounded-t-2xl">
-        <div className="flex items-center justify-between p-4 border-b border-border">
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex flex-col md:items-center md:justify-center md:p-4"
+      onClick={onClose}
+    >
+      <div
+        className="flex w-full flex-col bg-card border-border h-[100dvh] md:h-auto md:max-h-[85vh] md:max-w-lg md:rounded-xl md:border"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-center justify-between p-4 border-b border-border shrink-0">
           <h2 className="font-semibold">Add exercise</h2>
           <button onClick={onClose} className="text-muted-foreground hover:text-foreground p-1 -mr-1">
             <X className="size-5" />
           </button>
         </div>
-        <div className="p-3 border-b border-border">
+        <div className="p-3 border-b border-border shrink-0">
           <div className="relative">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 size-4 text-muted-foreground" />
             <Input
@@ -658,7 +782,7 @@ function ExercisePicker({
             />
           </div>
         </div>
-        <div className="overflow-y-auto flex-1 p-2">
+        <div className="overflow-y-auto flex-1 p-2 overscroll-contain">
           {filtered.length === 0 && (
             <div className="text-center text-sm text-muted-foreground py-8">No matches.</div>
           )}

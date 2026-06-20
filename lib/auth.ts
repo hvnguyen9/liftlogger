@@ -1,3 +1,4 @@
+import { cache } from "react";
 import { PrismaAdapter } from "@auth/prisma-adapter";
 import type { NextAuthOptions } from "next-auth";
 import { getServerSession } from "next-auth";
@@ -58,9 +59,11 @@ export const authOptions: NextAuthOptions = {
   },
 };
 
-export function auth() {
+// Memoized per request so the layout + page don't each re-run the DB session
+// lookup on every navigation.
+export const auth = cache(function auth() {
   return getServerSession(authOptions);
-}
+});
 
 export async function requireUser() {
   const session = await auth();
