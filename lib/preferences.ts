@@ -1,6 +1,5 @@
 import { cache } from "react";
 import { prisma } from "./prisma";
-import type { UserPreferences } from "@prisma/client";
 
 export type WeightUnit = "lb" | "kg";
 
@@ -9,12 +8,6 @@ export type Preferences = {
   email: string | null;
   weightUnit: WeightUnit;
   timezone: string;
-  // TDEE profile (all nullable)
-  sex: string | null;
-  birthYear: number | null;
-  heightCm: number | null;
-  activityLevel: string | null;
-  dailyCalorieGoal: number | null;
 };
 
 export const getOrCreatePreferences = cache(async function getOrCreatePreferences(
@@ -28,7 +21,7 @@ export const getOrCreatePreferences = cache(async function getOrCreatePreference
     prisma.userPreferences.findUnique({ where: { userId } }),
   ]);
 
-  let resolved: UserPreferences | null = prefs;
+  let resolved = prefs;
   if (!resolved) {
     resolved = await prisma.userPreferences.create({ data: { userId } });
   }
@@ -38,24 +31,7 @@ export const getOrCreatePreferences = cache(async function getOrCreatePreference
     email: user?.email ?? null,
     weightUnit: (resolved.weightUnit as WeightUnit) === "kg" ? "kg" : "lb",
     timezone: resolved.timezone,
-    sex: resolved.sex ?? null,
-    birthYear: resolved.birthYear ?? null,
-    heightCm: resolved.heightCm ?? null,
-    activityLevel: resolved.activityLevel ?? null,
-    dailyCalorieGoal: resolved.dailyCalorieGoal ?? null,
   };
-});
-
-/** Latest body weight in canonical lb, or null if none recorded. */
-export const getLatestBodyWeightLb = cache(async function getLatestBodyWeightLb(
-  userId: string
-): Promise<number | null> {
-  const latest = await prisma.bodyMetric.findFirst({
-    where: { userId },
-    orderBy: { recordedAt: "desc" },
-    select: { weightLb: true },
-  });
-  return latest?.weightLb ?? null;
 });
 
 // IANA tz subset for the simple picker. Full list is huge — these cover ~99% of users.

@@ -1,118 +1,199 @@
 import Link from "next/link";
-import { format, startOfWeek, endOfWeek, subDays, isAfter, isBefore } from "date-fns";
+import { format, startOfWeek, subDays } from "date-fns";
 import {
   Activity,
   Dumbbell,
-  Flame,
   LayoutTemplate,
+  Minus,
   Plus,
-  Scale,
   TrendingDown,
   TrendingUp,
   Trophy,
 } from "lucide-react";
 import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
-import { getLatestBodyWeightLb, getOrCreatePreferences } from "@/lib/preferences";
-import { todayInTz } from "@/lib/dates";
-import { dailyCalorieTarget } from "@/lib/tdee";
-import { displayBodyWeight, round } from "@/lib/units";
+import { getOrCreatePreferences } from "@/lib/preferences";
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { estimatedOneRepMax, cn } from "@/lib/utils";
+import { cn } from "@/lib/utils";
+
+// Epley e1RM in SQL: weight for singles, weight * (1 + reps/30) otherwise.
+const ONE_RM_SQL = `s."weight" * (CASE WHEN s."reps" <= 1 THEN 1 ELSE 1 + s."reps" / 30.0 END)`;
+
+type MainLiftRow = {
+  exerciseId: string;
+  name: string;
+  slug: string;
+  sessionRank: number; // 1 = latest session, 2 = previous
+  startedAt: Date;
+  weight: number;
+  reps: number;
+  oneRm: number;
+};
+
+type BestRow = {
+  exerciseId: string;
+  weight: number;
+  reps: number;
+  oneRm: number;
+  performedAt: Date;
+};
+
+type PrRow = {
+  exerciseId: string;
+  name: string;
+  slug: string;
+  weight: number;
+  reps: number;
+  oneRm: number;
+  prevBest: number;
+};
 
 export default async function DashboardPage() {
   const session = await auth();
   if (!session?.user?.id) return null;
   const userId = session.user.id;
   const prefs = await getOrCreatePreferences(userId);
-  const { weightUnit: unit, name: displayName, timezone } = prefs;
-  const today = todayInTz(timezone);
+  const { weightUnit: unit, name: displayName } = prefs;
 
   const now = new Date();
   const weekStart = startOfWeek(now, { weekStartsOn: 1 });
-  const weekEnd = endOfWeek(now, { weekStartsOn: 1 });
   const sevenDaysAgo = subDays(now, 7);
 
   const [
     recentWorkouts,
-    weekSets,
     activeWorkout,
-    allTimeSets,
-    bodyMetrics,
-    latestBodyWeightLb,
-    todayCalories,
+    weekWorkoutCount,
+    weekSetCount,
+    mainLiftSessions,
+    mainLiftBests,
+    recentPrs,
   ] = await Promise.all([
     prisma.workoutSession.findMany({
       where: { userId },
       orderBy: { startedAt: "desc" },
-      take: 5,
-      include: { sets: { select: { weight: true, reps: true, isWarmup: true } } },
-    }),
-    prisma.setEntry.findMany({
-      where: {
-        session: { userId },
-        createdAt: { gte: weekStart, lte: weekEnd },
-        isWarmup: false,
+      take: 3,
+      select: {
+        id: true,
+        name: true,
+        startedAt: true,
+        endedAt: true,
+        sets: { select: { weight: true, reps: true, isWarmup: true } },
       },
-      select: { weight: true, reps: true, exerciseId: true, createdAt: true },
     }),
     prisma.workoutSession.findFirst({
       where: { userId, endedAt: null },
       orderBy: { startedAt: "desc" },
+      select: { id: true },
     }),
-    prisma.setEntry.findMany({
-      where: { session: { userId }, isWarmup: false },
-      select: {
-        id: true,
-        weight: true,
-        reps: true,
-        exerciseId: true,
-        createdAt: true,
-        exercise: { select: { name: true, slug: true } },
-      },
+    prisma.workoutSession.count({
+      where: { userId, startedAt: { gte: weekStart } },
     }),
-    prisma.bodyMetric.findMany({
-      where: { userId, recordedAt: { gte: subDays(now, 30) } },
-      orderBy: { recordedAt: "asc" },
-      select: { weightLb: true, recordedAt: true },
+    prisma.setEntry.count({
+      where: { session: { userId }, createdAt: { gte: weekStart }, isWarmup: false },
     }),
-    getLatestBodyWeightLb(userId),
-    prisma.calorieEntry.findMany({
-      where: { userId, date: today },
-      select: { calories: true },
-    }),
+    // Top set of the latest and previous session for each compound lift.
+    prisma.$queryRawUnsafe<MainLiftRow[]>(
+      `
+      WITH session_tops AS (
+        SELECT DISTINCT ON (s."exerciseId", s."sessionId")
+          s."exerciseId" AS "exerciseId",
+          s."sessionId",
+          ws."startedAt" AS "startedAt",
+          s."weight"::float8 AS "weight",
+          s."reps"::int AS "reps",
+          (${ONE_RM_SQL})::float8 AS "oneRm"
+        FROM "SetEntry" s
+        JOIN "WorkoutSession" ws ON ws."id" = s."sessionId"
+        JOIN "Exercise" e ON e."id" = s."exerciseId"
+        WHERE ws."userId" = $1 AND e."isCompound" = true
+          AND s."isWarmup" = false AND s."weight" > 0 AND s."reps" > 0
+        ORDER BY s."exerciseId", s."sessionId", ${ONE_RM_SQL} DESC
+      ),
+      ranked AS (
+        SELECT st.*, e."name", e."slug",
+          DENSE_RANK() OVER (PARTITION BY st."exerciseId" ORDER BY st."startedAt" DESC)::int AS "sessionRank"
+        FROM session_tops st
+        JOIN "Exercise" e ON e."id" = st."exerciseId"
+      )
+      SELECT "exerciseId", "name", "slug", "sessionRank", "startedAt", "weight", "reps", "oneRm"
+      FROM ranked WHERE "sessionRank" <= 2
+      `,
+      userId
+    ),
+    // All-time best set (by e1RM) per compound lift.
+    prisma.$queryRawUnsafe<BestRow[]>(
+      `
+      SELECT DISTINCT ON (s."exerciseId")
+        s."exerciseId" AS "exerciseId",
+        s."weight"::float8 AS "weight",
+        s."reps"::int AS "reps",
+        (${ONE_RM_SQL})::float8 AS "oneRm",
+        ws."startedAt" AS "performedAt"
+      FROM "SetEntry" s
+      JOIN "WorkoutSession" ws ON ws."id" = s."sessionId"
+      JOIN "Exercise" e ON e."id" = s."exerciseId"
+      WHERE ws."userId" = $1 AND e."isCompound" = true
+        AND s."isWarmup" = false AND s."weight" > 0 AND s."reps" > 0
+      ORDER BY s."exerciseId", ${ONE_RM_SQL} DESC
+      `,
+      userId
+    ),
+    // PRs in the last 7 days: best recent e1RM per exercise that beats the
+    // lifetime best from before the window.
+    prisma.$queryRawUnsafe<PrRow[]>(
+      `
+      WITH working AS (
+        SELECT s."exerciseId", s."weight", s."reps", s."createdAt",
+          (${ONE_RM_SQL})::float8 AS one_rm
+        FROM "SetEntry" s
+        JOIN "WorkoutSession" ws ON ws."id" = s."sessionId"
+        WHERE ws."userId" = $1 AND s."isWarmup" = false AND s."weight" > 0 AND s."reps" > 0
+      ),
+      recent AS (
+        SELECT DISTINCT ON ("exerciseId") "exerciseId", "weight", "reps", one_rm
+        FROM working WHERE "createdAt" >= $2
+        ORDER BY "exerciseId", one_rm DESC
+      ),
+      previous AS (
+        SELECT "exerciseId", MAX(one_rm) AS best
+        FROM working WHERE "createdAt" < $2
+        GROUP BY "exerciseId"
+      )
+      SELECT r."exerciseId" AS "exerciseId", e."name", e."slug",
+        r."weight"::float8 AS "weight", r."reps"::int AS "reps",
+        r.one_rm AS "oneRm", COALESCE(p.best, 0)::float8 AS "prevBest"
+      FROM recent r
+      JOIN "Exercise" e ON e."id" = r."exerciseId"
+      LEFT JOIN previous p ON p."exerciseId" = r."exerciseId"
+      WHERE r.one_rm > COALESCE(p.best, 0)
+      ORDER BY r.one_rm - COALESCE(p.best, 0) DESC
+      `,
+      userId,
+      sevenDaysAgo
+    ),
   ]);
 
-  const calorieTarget = dailyCalorieTarget(prefs, latestBodyWeightLb);
-  const caloriesToday = todayCalories.reduce((acc, e) => acc + e.calories, 0);
-  const bodyWeight7dDelta = (() => {
-    if (bodyMetrics.length < 2) return null;
-    const first = bodyMetrics[0];
-    const last = bodyMetrics[bodyMetrics.length - 1];
-    return last.weightLb - first.weightLb;
-  })();
-
-  const weekVolume = weekSets.reduce((acc, s) => acc + s.weight * s.reps, 0);
-  const weekWorkouts = new Set(
-    recentWorkouts
-      .filter((w) => isAfter(w.startedAt, weekStart) && isBefore(w.startedAt, weekEnd))
-      .map((w) => w.id)
-  ).size;
-
-  // Recent PRs from last 7 days — group by exercise, take 1RM and compare to lifetime best before that date.
-  const recentPrs = computeRecentPrs(allTimeSets, sevenDaysAgo);
-
-  // Build volume-per-day for the last 7 days
-  const volumeByDay = Array.from({ length: 7 }).map((_, i) => {
-    const day = subDays(now, 6 - i);
-    const dayKey = format(day, "yyyy-MM-dd");
-    const total = weekSets
-      .filter((s) => format(s.createdAt, "yyyy-MM-dd") === dayKey)
-      .reduce((a, s) => a + s.weight * s.reps, 0);
-    return { label: format(day, "EEEEE"), value: total };
-  });
-  const maxDay = Math.max(1, ...volumeByDay.map((d) => d.value));
+  // Assemble main-lift cards: latest + previous session top sets, all-time best.
+  const bestByExercise = new Map(mainLiftBests.map((b) => [b.exerciseId, b]));
+  const liftMap = new Map<
+    string,
+    { name: string; slug: string; latest?: MainLiftRow; previous?: MainLiftRow }
+  >();
+  for (const row of mainLiftSessions) {
+    let entry = liftMap.get(row.exerciseId);
+    if (!entry) {
+      entry = { name: row.name, slug: row.slug };
+      liftMap.set(row.exerciseId, entry);
+    }
+    if (row.sessionRank === 1) entry.latest = row;
+    else entry.previous = row;
+  }
+  const mainLifts = Array.from(liftMap.entries())
+    .map(([exerciseId, l]) => ({ exerciseId, ...l, best: bestByExercise.get(exerciseId) }))
+    .filter((l) => l.latest)
+    .sort((a, b) => b.latest!.startedAt.getTime() - a.latest!.startedAt.getTime())
+    .slice(0, 4);
 
   return (
     <div className="p-4 md:p-8 max-w-5xl mx-auto">
@@ -139,31 +220,28 @@ export default async function DashboardPage() {
         </div>
       </header>
 
-      {/* Body + Calories row */}
-      <div className="grid sm:grid-cols-2 gap-3 mb-6">
-        <BodyWeightCard
-          latestLb={latestBodyWeightLb}
-          deltaLb={bodyWeight7dDelta}
-          unit={unit}
-        />
-        <CaloriesCard total={caloriesToday} target={calorieTarget} />
-      </div>
+      {activeWorkout && (
+        <Link href={`/workouts/${activeWorkout.id}`} className="md:hidden block mb-4">
+          <Card className="p-4 border-primary/30 bg-primary/[0.06] flex items-center justify-between">
+            <div className="flex items-center gap-2 text-sm font-semibold text-primary">
+              <Activity className="size-4" /> Workout in progress
+            </div>
+            <span className="text-xs text-primary font-medium">Resume →</span>
+          </Card>
+        </Link>
+      )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-6">
+      {/* Week strip */}
+      <div className="grid grid-cols-3 gap-3 mb-6">
         <KpiCard
           icon={<Activity className="size-4" />}
           label="Workouts this week"
-          value={weekWorkouts.toString()}
+          value={weekWorkoutCount.toString()}
         />
         <KpiCard
           icon={<Dumbbell className="size-4" />}
           label="Sets this week"
-          value={weekSets.length.toString()}
-        />
-        <KpiCard
-          icon={<TrendingUp className="size-4" />}
-          label="Volume this week"
-          value={`${Math.round(weekVolume).toLocaleString()} ${unit}`}
+          value={weekSetCount.toString()}
         />
         <KpiCard
           icon={<Trophy className="size-4" />}
@@ -172,26 +250,32 @@ export default async function DashboardPage() {
         />
       </div>
 
-      <div className="grid lg:grid-cols-2 gap-4 mb-4">
-        <Card className="p-5">
-          <div className="font-semibold mb-3">Volume — last 7 days</div>
-          <div className="flex items-end justify-between gap-2 h-32">
-            {volumeByDay.map((d, i) => (
-              <div key={i} className="flex flex-col items-center gap-1 flex-1">
-                <div
-                  className="w-full rounded-t bg-primary/70"
-                  style={{ height: `${(d.value / maxDay) * 100}%`, minHeight: 2 }}
-                  title={`${Math.round(d.value).toLocaleString()} lb`}
-                />
-                <div className="text-xs text-muted-foreground">{d.label}</div>
-              </div>
+      {/* Main lifts */}
+      <section className="mb-6">
+        <div className="flex items-center justify-between mb-3">
+          <h2 className="font-semibold">Main lifts</h2>
+          <Link href="/exercises" className="text-xs text-primary hover:underline">
+            All exercises
+          </Link>
+        </div>
+        {mainLifts.length === 0 ? (
+          <Card className="p-6 text-sm text-muted-foreground text-center">
+            Log some compound lifts (squat, bench, deadlift…) and your progress will show up here.
+          </Card>
+        ) : (
+          <div className="grid sm:grid-cols-2 gap-3">
+            {mainLifts.map((lift) => (
+              <MainLiftCard key={lift.exerciseId} lift={lift} unit={unit} />
             ))}
           </div>
-        </Card>
+        )}
+      </section>
 
+      <div className="grid lg:grid-cols-2 gap-4">
+        {/* Recent PRs */}
         <Card className="p-5">
           <div className="font-semibold mb-3 flex items-center gap-2">
-            <Trophy className="size-4 text-primary" /> Recent PRs
+            <Trophy className="size-4 text-primary" /> PRs — last 7 days
           </div>
           {recentPrs.length === 0 ? (
             <div className="text-sm text-muted-foreground py-6 text-center">
@@ -202,168 +286,164 @@ export default async function DashboardPage() {
               {recentPrs.slice(0, 5).map((pr) => (
                 <Link
                   key={pr.exerciseId}
-                  href={`/exercises/${pr.exerciseSlug}`}
+                  href={`/exercises/${pr.slug}`}
                   className="flex items-center justify-between rounded-md p-2 hover:bg-accent/40"
                 >
                   <div className="min-w-0">
-                    <div className="font-medium truncate">{pr.exerciseName}</div>
-                    <div className="text-xs text-muted-foreground">
+                    <div className="font-medium truncate">{pr.name}</div>
+                    <div className="text-xs text-muted-foreground tabular-nums">
                       {pr.weight} {unit} × {pr.reps} · est 1RM {Math.round(pr.oneRm)} {unit}
                     </div>
                   </div>
-                  <div className="text-xs text-emerald-500 font-medium">
-                    +{Math.round(pr.delta)} {unit}
+                  <div className="text-xs text-emerald-500 font-medium tabular-nums shrink-0">
+                    {pr.prevBest > 0 ? `+${Math.round(pr.oneRm - pr.prevBest)} ${unit}` : "first!"}
                   </div>
                 </Link>
               ))}
             </div>
           )}
         </Card>
-      </div>
 
-      <Card className="p-5">
-        <div className="flex items-center justify-between mb-3">
-          <div className="font-semibold">Recent workouts</div>
-          <Link href="/workouts" className="text-xs text-primary hover:underline">
-            View all
-          </Link>
-        </div>
-        {recentWorkouts.length === 0 ? (
-          <div className="text-sm text-muted-foreground py-6 text-center">
-            No workouts yet. Tap "Start workout" to begin.
+        {/* Recent workouts */}
+        <Card className="p-5">
+          <div className="flex items-center justify-between mb-3">
+            <div className="font-semibold">Recent workouts</div>
+            <Link href="/workouts" className="text-xs text-primary hover:underline">
+              View all
+            </Link>
           </div>
-        ) : (
-          <div className="space-y-1">
-            {recentWorkouts.map((w) => {
-              const working = w.sets.filter((s) => !s.isWarmup);
-              const volume = working.reduce((a, s) => a + s.weight * s.reps, 0);
-              return (
-                <Link
-                  key={w.id}
-                  href={`/workouts/${w.id}`}
-                  className="flex items-center justify-between rounded-md px-3 py-2 hover:bg-accent/40"
-                >
-                  <div className="min-w-0">
-                    <div className="font-medium truncate">
-                      {w.name || format(w.startedAt, "EEE, MMM d")}
-                      {!w.endedAt && (
-                        <span className="ml-2 text-xs text-primary">· active</span>
-                      )}
+          {recentWorkouts.length === 0 ? (
+            <div className="text-sm text-muted-foreground py-6 text-center">
+              No workouts yet. Tap &ldquo;Start workout&rdquo; to begin.
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {recentWorkouts.map((w) => {
+                const working = w.sets.filter((s) => !s.isWarmup);
+                const volume = working.reduce((a, s) => a + s.weight * s.reps, 0);
+                return (
+                  <Link
+                    key={w.id}
+                    href={`/workouts/${w.id}`}
+                    className="flex items-center justify-between rounded-md px-3 py-2 hover:bg-accent/40"
+                  >
+                    <div className="min-w-0">
+                      <div className="font-medium truncate">
+                        {w.name || format(w.startedAt, "EEE, MMM d")}
+                        {!w.endedAt && <span className="ml-2 text-xs text-primary">· active</span>}
+                      </div>
+                      <div className="text-xs text-muted-foreground tabular-nums">
+                        {format(w.startedAt, "MMM d, h:mm a")} · {working.length} sets ·{" "}
+                        {Math.round(volume).toLocaleString()} {unit}
+                      </div>
                     </div>
-                    <div className="text-xs text-muted-foreground">
-                      {format(w.startedAt, "MMM d, h:mm a")} · {working.length} sets ·{" "}
-                      {Math.round(volume).toLocaleString()} {unit}
-                    </div>
-                  </div>
-                </Link>
-              );
-            })}
-          </div>
-        )}
-      </Card>
+                  </Link>
+                );
+              })}
+            </div>
+          )}
+        </Card>
+      </div>
     </div>
   );
 }
 
-function BodyWeightCard({
-  latestLb,
-  deltaLb,
+function MainLiftCard({
+  lift,
   unit,
 }: {
-  latestLb: number | null;
-  deltaLb: number | null;
+  lift: {
+    exerciseId: string;
+    name: string;
+    slug: string;
+    latest?: MainLiftRow;
+    previous?: MainLiftRow;
+    best?: BestRow;
+  };
   unit: "lb" | "kg";
 }) {
-  if (latestLb == null) {
-    return (
-      <Link href="/body">
-        <Card className="p-5 hover:bg-accent/30 transition-colors h-full">
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-2">
-            <Scale className="size-4" /> Body weight
-          </div>
-          <div className="text-sm text-muted-foreground">
-            No entries yet. Log your first weight →
-          </div>
-        </Card>
-      </Link>
-    );
-  }
-  const display = displayBodyWeight(latestLb, unit);
-  const deltaDisplay = deltaLb !== null ? round(unit === "kg" ? deltaLb * 0.453592 : deltaLb, 1) : null;
+  const { latest, previous, best } = lift;
+  if (!latest) return null;
+  const delta = previous ? latest.oneRm - previous.oneRm : null;
+  const isAllTimeBest = best && latest.oneRm >= best.oneRm - 0.001;
+
   return (
-    <Link href="/body">
-      <Card className="p-5 hover:bg-accent/30 transition-colors h-full">
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Scale className="size-4" /> Body weight
-          </div>
-          {deltaDisplay !== null && (
-            <div
+    <Link href={`/exercises/${lift.slug}`}>
+      <Card className="p-4 h-full hover:bg-accent/30 transition-colors">
+        <div className="flex items-center justify-between gap-2 mb-3">
+          <div className="font-semibold truncate">{lift.name}</div>
+          {isAllTimeBest ? (
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-primary bg-primary/10 rounded-full px-2 py-0.5 shrink-0">
+              At PR
+            </span>
+          ) : delta !== null ? (
+            <span
               className={cn(
-                "flex items-center gap-1 text-xs font-mono tabular-nums",
-                deltaDisplay === 0 && "text-muted-foreground"
+                "flex items-center gap-1 text-xs font-medium tabular-nums shrink-0",
+                delta > 0 ? "text-emerald-500" : delta < 0 ? "text-rose-500" : "text-muted-foreground"
               )}
             >
-              {deltaDisplay > 0 ? (
+              {delta > 0 ? (
                 <TrendingUp className="size-3.5" />
-              ) : deltaDisplay < 0 ? (
+              ) : delta < 0 ? (
                 <TrendingDown className="size-3.5" />
-              ) : null}
-              {deltaDisplay > 0 ? "+" : ""}
-              {deltaDisplay} {unit} <span className="text-muted-foreground">30d</span>
-            </div>
-          )}
+              ) : (
+                <Minus className="size-3.5" />
+              )}
+              {delta > 0 ? "+" : ""}
+              {Math.round(delta)} {unit}
+            </span>
+          ) : null}
         </div>
-        <div className="font-bold text-3xl tabular-nums">
-          {display}
-          <span className="text-base text-muted-foreground ml-1.5">{unit}</span>
-        </div>
-      </Card>
-    </Link>
-  );
-}
 
-function CaloriesCard({ total, target }: { total: number; target: number | null }) {
-  const percent = target ? Math.min(100, (total / target) * 100) : 0;
-  const remaining = target ? target - total : null;
-  return (
-    <Link href="/calories">
-      <Card className="p-5 hover:bg-accent/30 transition-colors h-full">
-        <div className="flex items-center justify-between mb-2">
-          <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-            <Flame className="size-4" /> Calories today
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+              Last session · {format(latest.startedAt, "MMM d")}
+            </div>
+            <div className="font-mono font-bold tabular-nums text-lg leading-tight mt-0.5">
+              {latest.weight}
+              <span className="text-muted-foreground text-xs mx-0.5">×</span>
+              {latest.reps}
+            </div>
+            <div className="text-[11px] text-muted-foreground tabular-nums">
+              e1RM {Math.round(latest.oneRm)} {unit}
+            </div>
           </div>
-          {target && (
-            <div className="text-xs text-muted-foreground tabular-nums">
-              / {target.toLocaleString()}
+          <div>
+            <div className="text-[10px] uppercase tracking-wide text-muted-foreground">
+              {previous ? `Previous · ${format(previous.startedAt, "MMM d")}` : "All-time best"}
             </div>
-          )}
-        </div>
-        <div className="font-bold text-3xl tabular-nums mb-2">
-          {total.toLocaleString()}
-          <span className="text-base text-muted-foreground ml-1.5">kcal</span>
-        </div>
-        {target ? (
-          <>
-            <div className="h-1.5 rounded-full bg-muted overflow-hidden">
-              <div
-                className={cn(
-                  "h-full transition-all",
-                  total > target ? "bg-destructive" : "bg-primary"
-                )}
-                style={{ width: `${Math.min(100, percent)}%` }}
-              />
-            </div>
-            {remaining !== null && (
-              <div className="text-[11px] text-muted-foreground mt-1.5 tabular-nums">
-                {remaining >= 0
-                  ? `${remaining.toLocaleString()} remaining`
-                  : `${Math.abs(remaining).toLocaleString()} over`}
+            {previous ? (
+              <>
+                <div className="font-mono font-semibold tabular-nums text-lg leading-tight mt-0.5 text-muted-foreground">
+                  {previous.weight}
+                  <span className="text-xs mx-0.5">×</span>
+                  {previous.reps}
+                </div>
+                <div className="text-[11px] text-muted-foreground tabular-nums">
+                  e1RM {Math.round(previous.oneRm)} {unit}
+                </div>
+              </>
+            ) : best ? (
+              <div className="font-mono font-semibold tabular-nums text-lg leading-tight mt-0.5 text-muted-foreground">
+                {best.weight}
+                <span className="text-xs mx-0.5">×</span>
+                {best.reps}
               </div>
-            )}
-          </>
-        ) : (
-          <div className="text-xs text-muted-foreground">Set up TDEE in Settings →</div>
+            ) : null}
+          </div>
+        </div>
+
+        {best && previous && (
+          <div className="mt-3 pt-2.5 border-t border-border text-[11px] text-muted-foreground tabular-nums flex items-center justify-between">
+            <span>
+              All-time best · {best.weight} × {best.reps}
+            </span>
+            <span className="font-medium text-foreground">
+              e1RM {Math.round(best.oneRm)} {unit}
+            </span>
+          </div>
         )}
       </Card>
     </Link>
@@ -375,7 +455,7 @@ function KpiCard({ icon, label, value }: { icon: React.ReactNode; label: string;
     <Card className="p-4">
       <div className="flex items-center gap-1.5 text-xs text-muted-foreground mb-1">
         {icon}
-        {label}
+        <span className="truncate">{label}</span>
       </div>
       <div className="text-2xl font-semibold tabular-nums">{value}</div>
     </Card>
@@ -387,70 +467,4 @@ function greeting() {
   if (h < 12) return "Morning";
   if (h < 18) return "Afternoon";
   return "Evening";
-}
-
-type SetWithExercise = {
-  id: string;
-  weight: number;
-  reps: number;
-  exerciseId: string;
-  createdAt: Date;
-  exercise: { name: string; slug: string };
-};
-
-function computeRecentPrs(allSets: SetWithExercise[], since: Date) {
-  type Best = { oneRm: number; weight: number; reps: number };
-  const lifetimeBefore = new Map<string, Best>();
-  const recentBest = new Map<
-    string,
-    Best & { exerciseId: string; exerciseName: string; exerciseSlug: string }
-  >();
-
-  for (const s of allSets) {
-    const oneRm = estimatedOneRepMax(s.weight, s.reps);
-    if (s.createdAt < since) {
-      const prev = lifetimeBefore.get(s.exerciseId);
-      if (!prev || oneRm > prev.oneRm) {
-        lifetimeBefore.set(s.exerciseId, { oneRm, weight: s.weight, reps: s.reps });
-      }
-    } else {
-      const prev = recentBest.get(s.exerciseId);
-      if (!prev || oneRm > prev.oneRm) {
-        recentBest.set(s.exerciseId, {
-          oneRm,
-          weight: s.weight,
-          reps: s.reps,
-          exerciseId: s.exerciseId,
-          exerciseName: s.exercise.name,
-          exerciseSlug: s.exercise.slug,
-        });
-      }
-    }
-  }
-
-  const prs: Array<{
-    exerciseId: string;
-    exerciseName: string;
-    exerciseSlug: string;
-    weight: number;
-    reps: number;
-    oneRm: number;
-    delta: number;
-  }> = [];
-  for (const [exId, recent] of recentBest) {
-    const before = lifetimeBefore.get(exId);
-    const beforeOneRm = before?.oneRm ?? 0;
-    if (recent.oneRm > beforeOneRm) {
-      prs.push({
-        exerciseId: exId,
-        exerciseName: recent.exerciseName,
-        exerciseSlug: recent.exerciseSlug,
-        weight: recent.weight,
-        reps: recent.reps,
-        oneRm: recent.oneRm,
-        delta: recent.oneRm - beforeOneRm,
-      });
-    }
-  }
-  return prs.sort((a, b) => b.delta - a.delta);
 }

@@ -25,18 +25,25 @@ export const authOptions: NextAuthOptions = {
   providers: [
     EmailProvider({
       from: FROM_EMAIL,
-      maxAge: 60 * 60,
+      maxAge: 60 * 60 * 24,
       async sendVerificationRequest({ identifier, url }) {
+        // Email the interstitial /signin/confirm page instead of the raw
+        // verification URL. The verification token is single-use, and email
+        // security scanners (Gmail, Outlook SafeLinks, …) prefetch links —
+        // consuming the token before the user ever clicks. The interstitial
+        // only hits the consuming endpoint on an explicit button press.
+        const confirmUrl = new URL("/signin/confirm", url);
+        confirmUrl.searchParams.set("url", url);
         if (!resend) {
           // Dev fallback: log magic link to the server console.
-          console.log(`\n🔗 Magic sign-in link for ${identifier}:\n${url}\n`);
+          console.log(`\n🔗 Magic sign-in link for ${identifier}:\n${confirmUrl.toString()}\n`);
           return;
         }
         const { error } = await resend.emails.send({
           from: FROM_EMAIL,
           to: identifier,
           subject: "Your Lift Logger sign-in link",
-          html: signInEmailHtml({ url, email: identifier }),
+          html: signInEmailHtml({ url: confirmUrl.toString(), email: identifier }),
         });
         if (error) {
           throw new Error(`Resend email failed: ${error.message ?? error.name}`);
@@ -78,7 +85,7 @@ function signInEmailHtml({ url, email }: { url: string; email: string }) {
     <h1 style="margin:0 0 8px;font-size:24px;color:#22d3ee;">Lift Logger</h1>
     <p style="margin:0 0 24px;color:#a3a3a3;font-size:14px;">Signing in as ${email}</p>
     <a href="${url}" style="display:inline-block;padding:12px 24px;background:#0891b2;color:#fff;text-decoration:none;border-radius:8px;font-weight:600;">Sign in</a>
-    <p style="margin:24px 0 0;color:#737373;font-size:12px;">This link expires in 1 hour. If you didn't request it, you can ignore this email.</p>
+    <p style="margin:24px 0 0;color:#737373;font-size:12px;">This link expires in 24 hours. If you didn't request it, you can ignore this email.</p>
   </div>
 </body></html>`;
 }

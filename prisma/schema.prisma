@@ -21,9 +21,7 @@ model User {
   workoutSessions WorkoutSession[]
   customExercises Exercise[]        @relation("UserCustomExercises")
   preferences     UserPreferences?
-  bodyMetrics     BodyMetric[]
   templates       WorkoutTemplate[]
-  calorieEntries  CalorieEntry[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -161,31 +159,10 @@ model UserPreferences {
   weightUnit String  @default("lb") // "lb" or "kg"
   timezone  String   @default("America/Los_Angeles")
 
-  // For TDEE — Mifflin-St Jeor. All optional until user fills them in.
-  sex              String? // "male" | "female"
-  birthYear        Int?
-  heightCm         Float?  // canonical cm; displayed as ft/in or cm based on weightUnit
-  activityLevel    String? // "sedentary" | "light" | "moderate" | "active" | "very_active"
-  dailyCalorieGoal Int?    // optional override for computed TDEE
-
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-}
-
-// ─── Body metrics ─────────────────────────────────────────────────────────────
-
-model BodyMetric {
-  id         String   @id @default(cuid())
-  userId     String
-  weightLb   Float    // canonical lb; displayed in user's preferred unit
-  recordedAt DateTime @default(now())
-  notes      String?
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId, recordedAt])
 }
 
 // ─── Workout templates ────────────────────────────────────────────────────────
@@ -219,19 +196,4 @@ model TemplateExercise {
   exercise Exercise        @relation(fields: [exerciseId], references: [id], onDelete: Restrict)
 
   @@index([templateId, order])
-}
-
-// ─── Calorie tracking ─────────────────────────────────────────────────────────
-
-model CalorieEntry {
-  id        String   @id @default(cuid())
-  userId    String
-  date      String   // YYYY-MM-DD in user's timezone
-  calories  Int
-  label     String?  // e.g. "breakfast"
-  createdAt DateTime @default(now())
-
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
-
-  @@index([userId, date])
 }

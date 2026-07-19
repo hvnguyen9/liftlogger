@@ -3,6 +3,14 @@ import { auth } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { WorkoutSessionClient, type LastPerformance } from "./session-client";
 
+const SLIM_EXERCISE_SELECT = {
+  id: true,
+  slug: true,
+  name: true,
+  muscleGroup: true,
+  equipment: true,
+} as const;
+
 export default async function WorkoutPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const session = await auth();
@@ -15,18 +23,17 @@ export default async function WorkoutPage({ params }: { params: Promise<{ id: st
       include: {
         sets: {
           orderBy: [{ createdAt: "asc" }, { setNumber: "asc" }],
-          include: { exercise: true },
+          include: { exercise: { select: SLIM_EXERCISE_SELECT } },
         },
       },
     }),
     prisma.exercise.findMany({
       where: { OR: [{ ownerId: null }, { ownerId: userId }] },
       orderBy: [{ muscleGroup: "asc" }, { name: "asc" }],
+      select: SLIM_EXERCISE_SELECT,
     }),
   ]);
   if (!workout || workout.userId !== userId) notFound();
-
-  const exerciseById = Object.fromEntries(exercises.map((e) => [e.id, e]));
 
   // For each exercise in this session, find the most recent working set from a
   // *prior* session so we can show "last time" and pre-fill weight/reps for
@@ -60,7 +67,6 @@ export default async function WorkoutPage({ params }: { params: Promise<{ id: st
     <WorkoutSessionClient
       workout={workout}
       exercises={exercises}
-      exerciseById={exerciseById}
       lastPerformance={lastPerformance}
     />
   );

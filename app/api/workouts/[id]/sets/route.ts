@@ -17,32 +17,33 @@ export async function POST(req: NextRequest, ctx: RouteContext<"/api/workouts/[i
   if (!session?.user?.id) return NextResponse.json({ error: "UNAUTHENTICATED" }, { status: 401 });
   const { id: sessionId } = await ctx.params;
 
-  const workout = await prisma.workoutSession.findUnique({ where: { id: sessionId } });
-  if (!workout || workout.userId !== session.user.id) {
-    return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
-  }
-
   const body = await req.json().catch(() => ({}));
   const parsed = SetSchema.safeParse(body);
   if (!parsed.success) return NextResponse.json({ error: "INVALID_INPUT", issues: parsed.error.flatten() }, { status: 400 });
 
-  // setNumber = (count of existing sets for this exercise in this session) + 1
-  const existing = await prisma.setEntry.count({
-    where: { sessionId, exerciseId: parsed.data.exerciseId },
+  // One roundtrip: ownership check + count of existing sets for this exercise.
+  const workout = await prisma.workoutSession.findUnique({
+    where: { id: sessionId },
+    select: {
+      userId: true,
+      _count: { select: { sets: { where: { exerciseId: parsed.data.exerciseId } } } },
+    },
   });
+  if (!workout || workout.userId !== session.user.id) {
+    return NextResponse.json({ error: "NOT_FOUND" }, { status: 404 });
+  }
 
   const set = await prisma.setEntry.create({
     data: {
       sessionId,
       exerciseId: parsed.data.exerciseId,
-      setNumber: existing + 1,
+      setNumber: workout._count.sets + 1,
       weight: parsed.data.weight,
       reps: parsed.data.reps,
       rpe: parsed.data.rpe ?? null,
       isWarmup: parsed.data.isWarmup ?? false,
       notes: parsed.data.notes ?? null,
     },
-    include: { exercise: true },
   });
 
   return NextResponse.json({ set });

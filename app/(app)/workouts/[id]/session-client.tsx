@@ -29,10 +29,23 @@ import { Badge } from "@/components/ui/badge";
 import { useWeightUnit } from "@/components/preferences-provider";
 import { cn, estimatedOneRepMax } from "@/lib/utils";
 
-type FullSet = SetEntry & { exercise: Exercise };
+// Slim projection — the full Exercise row (description text etc.) would bloat
+// the RSC payload for every set.
+export type SlimExercise = Pick<
+  Exercise,
+  "id" | "slug" | "name" | "muscleGroup" | "equipment"
+>;
+type FullSet = SetEntry & { exercise: SlimExercise };
 type Workout = WorkoutSession & { sets: FullSet[] };
 
 export type LastPerformance = { weight: number; reps: number; performedAt: Date };
+
+// Client-only ids for optimistic sets, replaced by the server id on save.
+let tempSeq = 0;
+function nextTempId() {
+  tempSeq += 1;
+  return `temp-${tempSeq}`;
+}
 
 const MUSCLE_LABELS: Record<string, string> = {
   CHEST: "Chest",
@@ -52,12 +65,10 @@ const MUSCLE_LABELS: Record<string, string> = {
 export function WorkoutSessionClient({
   workout: initial,
   exercises,
-  exerciseById: initialExerciseMap,
   lastPerformance = {},
 }: {
   workout: Workout;
-  exercises: Exercise[];
-  exerciseById: Record<string, Exercise>;
+  exercises: SlimExercise[];
   lastPerformance?: Record<string, LastPerformance>;
 }) {
   const router = useRouter();
@@ -67,18 +78,23 @@ export function WorkoutSessionClient({
   const [menuOpen, setMenuOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
-  const [_, startTransition] = useTransition();
+  const [, startTransition] = useTransition();
 
   const completedSet = useMemo(
     () => new Set(workout.completedExerciseIds ?? []),
     [workout.completedExerciseIds]
   );
 
+  const exerciseById = useMemo(
+    () => Object.fromEntries(exercises.map((e) => [e.id, e])),
+    [exercises]
+  );
+
   const groups = useMemo(() => {
-    const map = new Map<string, { exercise: Exercise; sets: FullSet[] }>();
+    const map = new Map<string, { exercise: SlimExercise; sets: FullSet[] }>();
     // First, seed groups from planned exercises (preserves template order, shows even before sets exist)
     for (const planId of workout.plannedExerciseIds ?? []) {
-      const exercise = initialExerciseMap[planId];
+      const exercise = exerciseById[planId];
       if (exercise) map.set(planId, { exercise, sets: [] });
     }
     // Then merge in actual sets
@@ -92,7 +108,7 @@ export function WorkoutSessionClient({
       ...g,
       sets: [...g.sets].sort((a, b) => a.setNumber - b.setNumber),
     }));
-  }, [workout.sets, workout.plannedExerciseIds, initialExerciseMap]);
+  }, [workout.sets, workout.plannedExerciseIds, exerciseById]);
 
   const totals = useMemo(() => {
     const working = workout.sets.filter((s) => !s.isWarmup);
@@ -101,21 +117,69 @@ export function WorkoutSessionClient({
     return { volume, setCount: working.length, exerciseCount: uniqueExercises };
   }, [workout.sets]);
 
-  async function addSet(exerciseId: string, weight: number, reps: number) {
-    const res = await fetch(`/api/workouts/${workout.id}/sets`, {
+  function addSet(exerciseId: string, weight: number, reps: number) {
+    const exercise = exerciseById[exerciseId];
+    if (!exercise) return;
+    // Optimistic: show the set immediately, reconcile with the server response.
+    const tempId = nextTempId();
+    setWorkout((w) => {
+      const setNumber =
+        w.sets
+          .filter((s) => s.exerciseId === exerciseId && !s.id.startsWith("__placeholder"))
+          .reduce((max, s) => Math.max(max, s.setNumber), 0) + 1;
+      const optimistic: FullSet = {
+        id: tempId,
+        sessionId: w.id,
+        exerciseId,
+        setNumber,
+        weight,
+        reps,
+        rpe: null,
+        isWarmup: false,
+        notes: null,
+        createdAt: new Date(),
+        exercise,
+      };
+      return { ...w, sets: [...w.sets, optimistic] };
+    });
+    fetch(`/api/workouts/${workout.id}/sets`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ exerciseId, weight, reps }),
-    });
-    if (!res.ok) return;
-    const { set } = (await res.json()) as { set: FullSet };
-    setWorkout((w) => ({ ...w, sets: [...w.sets, set] }));
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error("save failed");
+        const { set } = (await res.json()) as { set: SetEntry };
+        setWorkout((w) => ({
+          ...w,
+          sets: w.sets.map((s) => (s.id === tempId ? { ...set, exercise } : s)),
+        }));
+      })
+      .catch(() => {
+        setWorkout((w) => ({ ...w, sets: w.sets.filter((s) => s.id !== tempId) }));
+        alert("Could not save set — check your connection and try again.");
+      });
   }
 
-  async function deleteSet(id: string) {
-    const res = await fetch(`/api/sets/${id}`, { method: "DELETE" });
-    if (!res.ok) return;
-    setWorkout((w) => ({ ...w, sets: w.sets.filter((s) => s.id !== id) }));
+  function deleteSet(id: string) {
+    // In-flight optimistic sets have no server row to delete yet.
+    if (id.startsWith("temp-")) return;
+    let removed: FullSet | undefined;
+    setWorkout((w) => {
+      removed = w.sets.find((s) => s.id === id);
+      return { ...w, sets: w.sets.filter((s) => s.id !== id) };
+    });
+    fetch(`/api/sets/${id}`, { method: "DELETE" })
+      .then((res) => {
+        if (!res.ok) throw new Error("delete failed");
+      })
+      .catch(() => {
+        if (removed) {
+          const restore = removed;
+          setWorkout((w) => ({ ...w, sets: [...w.sets, restore] }));
+        }
+        alert("Could not delete set — check your connection.");
+      });
   }
 
   async function setExerciseComplete(exerciseId: string, complete: boolean) {
@@ -197,7 +261,7 @@ export function WorkoutSessionClient({
     startTransition(() => router.push("/workouts"));
   }
 
-  function addExercise(exercise: Exercise) {
+  function addExercise(exercise: SlimExercise) {
     setPickerOpen(false);
     if (groups.find((g) => g.exercise.id === exercise.id)) return;
     setWorkout((w) => ({
@@ -393,12 +457,12 @@ function ExerciseBlock({
   readonly,
   unit,
 }: {
-  exercise: Exercise;
+  exercise: SlimExercise;
   sets: FullSet[];
   completed: boolean;
   prev: LastPerformance | null;
-  onAddSet: (weight: number, reps: number) => Promise<void>;
-  onDeleteSet: (id: string) => Promise<void>;
+  onAddSet: (weight: number, reps: number) => void;
+  onDeleteSet: (id: string) => void;
   onToggleComplete: (done: boolean) => Promise<void>;
   readonly: boolean;
   unit: "lb" | "kg";
@@ -409,15 +473,12 @@ function ExerciseBlock({
   const seed = last ?? prev;
   const [weight, setWeight] = useState<string>(seed ? String(seed.weight) : "");
   const [reps, setReps] = useState<string>(seed ? String(seed.reps) : "");
-  const [submitting, setSubmitting] = useState(false);
 
-  async function submit() {
+  function submit() {
     const w = parseFloat(weight);
     const r = parseInt(reps, 10);
     if (!isFinite(w) || w < 0 || !isFinite(r) || r < 0) return;
-    setSubmitting(true);
-    await onAddSet(w, r);
-    setSubmitting(false);
+    onAddSet(w, r);
   }
 
   const topSet = sets.reduce<FullSet | null>(
@@ -611,7 +672,7 @@ function ExerciseBlock({
             </div>
             <Button
               onClick={submit}
-              disabled={submitting || !weight || !reps}
+              disabled={!weight || !reps}
               size="lg"
               className="h-12 px-5"
             >
@@ -728,8 +789,8 @@ function ExercisePicker({
   onPick,
   onClose,
 }: {
-  exercises: Exercise[];
-  onPick: (e: Exercise) => void;
+  exercises: SlimExercise[];
+  onPick: (e: SlimExercise) => void;
   onClose: () => void;
 }) {
   const [query, setQuery] = useState("");

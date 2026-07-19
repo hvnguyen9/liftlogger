@@ -1,15 +1,36 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { signIn } from "next-auth/react";
 import { Dumbbell } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 
+// NextAuth redirects back here with ?error=… when a magic link fails.
+const AUTH_ERRORS: Record<string, string> = {
+  Verification:
+    "That sign-in link is invalid or was already used. Enter your email to get a fresh one.",
+  AccessDenied: "That email isn't allowed to sign in.",
+  Configuration: "Sign-in is misconfigured on the server. Try again later.",
+};
+
 export default function SignInPage() {
+  return (
+    <Suspense>
+      <SignInForm />
+    </Suspense>
+  );
+}
+
+function SignInForm() {
+  const searchParams = useSearchParams();
+  const authError = searchParams.get("error");
   const [email, setEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    authError ? (AUTH_ERRORS[authError] ?? "Could not sign you in. Try again.") : null
+  );
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -66,7 +87,7 @@ export default function SignInPage() {
         </form>
 
         <p className="text-xs text-muted-foreground text-center mt-8 max-w-[260px]">
-          We'll email you a one-tap link. No password to remember.
+          We&rsquo;ll email you a one-tap link. No password to remember.
         </p>
       </div>
     </div>
